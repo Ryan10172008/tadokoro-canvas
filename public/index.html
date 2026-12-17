@@ -186,6 +186,7 @@
   var revealOn=false, revealAlpha=0;
   var idleTimer=null, idlePending=false;
   var demo=null, transforms=0;
+  var shownPct=0, morphPctFrom=0, morphPctTo=0;
   var rafId=null, hoverPos=null, erasing=false;
 
   function clamp(v,a,b){return v<a?a:(v>b?b:v);}
@@ -352,7 +353,9 @@
     });
     strokes=[];
     phase='morph'; morphKind='face'; morphStart=performance.now();
-    hideHint(); whoosh(true); syncUI(); startLoop();
+    morphPctFrom=shownPct;
+    morphPctTo=Math.min(100,Math.round(desired/2100*100));
+    hideToast(); hideHint(); whoosh(true); syncUI(); startLoop();
   }
   function doReturn(){
     if(phase!=='assembled') return;
@@ -366,7 +369,8 @@
       morphTotal=Math.max(morphTotal,s.delay+s.dur);
     });
     phase='morph'; morphKind='back'; morphStart=performance.now();
-    hideHint(); whoosh(false); syncUI(); startLoop();
+    morphPctFrom=shownPct; morphPctTo=0;
+    hideToast(); hideHint(); whoosh(false); syncUI(); startLoop();
   }
   function finishMorph(){
     segs.forEach(function(s){s.x=s.bx;s.y=s.by;s.ang=s.bang;s.len=s.blen;s.w=s.bw;});
@@ -381,7 +385,7 @@
       fanfare();
     }else{
       phase='draw';
-      showHint('變回你的線條了，再畫幾筆也可以',3600);
+      showHint('變回你的線條了——再畫幾筆，或按「重組成前輩」',3600);
     }
     syncUI();
   }
@@ -468,6 +472,8 @@
         s.len=lerp(s.alen,s.blen,e)*(1+0.18*Math.sin(Math.PI*e));
         s.w=lerp(s.aw,s.bw,e);
       });
+      shownPct=Math.round(lerp(morphPctFrom,morphPctTo,easeInOut(clamp(t/morphTotal,0,1))));
+      countEl.textContent=shownPct+'%';
       if(t>=morphTotal) finishMorph(); else busy=true;
     }
     var goal=(revealOn&&phase==='assembled')?0.92:0;
@@ -528,15 +534,21 @@
     clearTimeout(toastTimer);
     toastTimer=setTimeout(function(){toastEl.classList.remove('show');},2400);
   }
+  function hideToast(){
+    clearTimeout(toastTimer);
+    toastEl.classList.remove('show');
+  }
   function showHint(msg,fadeAfter){
     hintEl.textContent=msg; hintEl.style.opacity='1';
     clearTimeout(hintTimer);
     if(fadeAfter) hintTimer=setTimeout(function(){hintEl.style.opacity='0';},fadeAfter);
   }
   function hideHint(){ clearTimeout(hintTimer); hintEl.style.opacity='0'; }
+  function assembledPct(){return Math.min(100,Math.round(segs.length/2100*100));}
   function syncUI(){
-    var pct=hasInk()?Math.min(100,Math.round(desiredCount()/2100*100)):0;
-    countEl.textContent=pct+'%';
+    if(phase==='assembled') shownPct=assembledPct();
+    else if(phase==='draw') shownPct=0;
+    countEl.textContent=shownPct+'%';
     transformBtn.disabled=phase==='morph'||!hasInk()||!edgesReady;
     transformBtn.classList.toggle('ready',idlePending&&phase!=='morph');
     var canReturn=phase==='assembled'&&strokes.length===0;
@@ -592,7 +604,11 @@
     draw();
   });
   function endPointer(){
-    if(erasing){ erasing=false; syncUI(); draw(); return; }
+    if(erasing){
+      erasing=false; syncUI(); draw();
+      if(phase==='draw'&&strokes.length) scheduleIdle(1800);
+      return;
+    }
     if(!drawing) return;
     drawing=false; curStroke=null;
     syncUI(); draw();
@@ -604,24 +620,39 @@
   board.addEventListener('pointerleave',function(){ hoverPos=null; if(mode==='erase') draw(); });
 
   function eraseAt(p){
-    var r=30;
+    var r=30, segBefore=segs.length, strokeBefore=strokes.length;
     segs=segs.filter(function(s){return Math.hypot(s.x-p.x,s.y-p.y)>r;});
     strokes=strokes.filter(function(st){
       return !st.pts.some(function(q){return Math.hypot(q.x-p.x,q.y-p.y)<=r;});
     });
     if(segs.length===0&&phase==='assembled') phase='draw';
+    if(segs.length<segBefore||strokes.length<strokeBefore){
+      hideToast();
+      if(phase==='assembled'&&segs.length<segBefore)
+        showHint('擦掉了一部分，前輩變淡了——再畫幾筆補回來',3200);
+      else if(!hasInk())
+        showHint('隨便畫，畫完停一下就好');
+      if(revealAlpha>0.01) startLoop();
+    }
     syncUI(); draw();
   }
 
   // ---------- toolbar ----------
   var modes={draw:'mDraw',erase:'mErase'};
+  function setMode(m){
+    mode=m;
+    Object.keys(modes).forEach(function(k){
+      document.getElementById(modes[k]).setAttribute('aria-pressed',k===m?'true':'false');
+    });
+  }
   Object.keys(modes).forEach(function(m){
     document.getElementById(modes[m]).addEventListener('click',function(){
-      mode=m;
-      Object.keys(modes).forEach(function(k){
-        document.getElementById(modes[k]).setAttribute('aria-pressed',k===m?'true':'false');
-      });
-      showHint(m==='draw'?'隨便畫，畫完停一下就好':'拖曳擦掉線條',3000);
+      setMode(m);
+      if(m==='erase'){ cancelIdle(); showHint('拖曳擦掉線條',3000); }
+      else{
+        showHint('隨便畫，畫完停一下就好',3000);
+        if(phase==='draw'&&strokes.length) scheduleIdle(1800);
+      }
       draw();
     });
   });
@@ -645,12 +676,24 @@
   });
   undoBtn.addEventListener('click',function(){
     unlockAudio();
-    cancelIdle(); cancelDemo();
-    if(strokes.length){ strokes.pop(); syncUI(); draw(); }
-    else { doReturn(); draw(); }
+    var hadDemo=!!demo;
+    cancelIdle(); cancelDemo(); hideToast();
+    if(!hadDemo&&strokes.length) strokes.pop();
+    else if(!hadDemo&&phase==='assembled'){ doReturn(); draw(); return; }
+    if(strokes.length){
+      showHint('線條開始躁動了…');
+      scheduleIdle(1600);
+    }else if(phase==='assembled'){
+      showHint('重組完成——再畫幾筆，他會更清楚',3600);
+    }else if(segs.length){
+      showHint('線條都在這裡——再畫幾筆，或按「重組成前輩」',3600);
+    }else{
+      showHint('隨便畫，畫完停一下就好');
+    }
+    syncUI(); draw();
   });
   document.getElementById('clearBtn').addEventListener('click',function(){
-    cancelIdle(); cancelDemo();
+    cancelIdle(); cancelDemo(); setMode('draw');
     strokes=[]; segs=[]; phase='draw'; revealAlpha=0;
     syncUI(); draw();
     showHint('隨便畫，畫完停一下就好');
